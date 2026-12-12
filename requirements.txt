@@ -1,0 +1,5 @@
+python-telegram-bot==21.10
+fastapi==0.115.6
+uvicorn[standard]==0.32.1
+gradio_client>=1.5.0,<2.0.0
+python-dotenv==1.0.1
