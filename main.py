@@ -66,6 +66,7 @@ MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 
 # تقسيم المقاطع الطويلة إلى أجزاء كل منها 3.5 دقائق لتجنب انتهاء مهلة GPU
 CHUNK_SECONDS = int(os.getenv("CHUNK_SECONDS", "210"))
+CHUNK_TIMEOUT_SECONDS = int(os.getenv("CHUNK_TIMEOUT_SECONDS", "120"))
 ALLOWED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"}
 
 active_users: set[int] = set()
@@ -247,6 +248,7 @@ async def separate_chunk_http(
         event_type = ""
         result_data: Any = None
         error_detail = ""
+        sse_deadline = time.monotonic() + CHUNK_TIMEOUT_SECONDS
 
         async with client.stream(
             "GET",
@@ -259,6 +261,9 @@ async def separate_chunk_http(
                 raise RuntimeError("انقطع الاتصال بمحرك عزل الصوت. حاول مرة أخرى.")
 
             async for raw_line in sse_resp.aiter_lines():
+                if time.monotonic() > sse_deadline:
+                    logger.error("Gradio SSE exceeded %ds total timeout", CHUNK_TIMEOUT_SECONDS)
+                    raise RuntimeError("استغرق محرك العزل وقتاً أطول من المعتاد. جاري المحاولة مجدداً...")
                 line = raw_line.strip()
                 if not line:
                     continue
@@ -367,11 +372,28 @@ async def separate_full_audio(
 
         # محاولة العزل مع إعادة محاولة واحدة عند الأخطاء المؤقتة
         last_err: Optional[Exception] = None
+        chunk_t0 = time.monotonic()
+        logger.info("Processing chunk %d/%d (%s)", idx, total, chunk_path.name)
         for attempt in range(2):
             try:
-                await separate_chunk_http(chunk_path, chunk_path.name, vocal_out)
+                await asyncio.wait_for(
+                    separate_chunk_http(chunk_path, chunk_path.name, vocal_out),
+                    timeout=CHUNK_TIMEOUT_SECONDS + 45,
+                )
+                logger.info(
+                    "Finished chunk %d/%d in %.1fs",
+                    idx,
+                    total,
+                    time.monotonic() - chunk_t0,
+                )
                 last_err = None
                 break
+            except asyncio.TimeoutError as exc:
+                last_err = RuntimeError("انتهت مهلة معالجة أحد الأجزاء على محرك العزل.")
+                logger.warning("Chunk %d/%d timed out (attempt %d)", idx, total, attempt + 1)
+                if attempt == 1:
+                    raise last_err from exc
+                await asyncio.sleep(3)
             except RuntimeError as exc:
                 last_err = exc
                 if "HF_TOKEN" in str(exc) or attempt == 1:
