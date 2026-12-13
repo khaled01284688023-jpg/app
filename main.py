@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -10,9 +11,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Request
-from gradio_client import Client, handle_file
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import (
@@ -29,11 +30,18 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+# إخفاء سجلات httpx حتى لا يظهر توكن البوت داخل الـ Logs
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("render-vocal-bot")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
-GRADIO_SPACE = os.getenv("GRADIO_SPACE", "r3gm/Audio_separator").strip() or "r3gm/Audio_separator"
+GRADIO_HOST = (
+    os.getenv("GRADIO_HOST", "https://r3gm-audio-separator.hf.space")
+    .strip()
+    .rstrip("/")
+)
 BASE_WEBHOOK_URL = (
     os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
 ).strip().rstrip("/")
@@ -52,6 +60,13 @@ def get_webhook_secret() -> str:
         return raw
     seed = raw or TELEGRAM_BOT_TOKEN or "default-webhook-secret"
     return hashlib.sha256(f"telegram-webhook:{seed}".encode("utf-8")).hexdigest()
+
+
+def build_gradio_headers() -> dict[str, str]:
+    headers = {"User-Agent": "TelegramVocalRemoverBot/1.0"}
+    if HF_TOKEN:
+        headers["Authorization"] = f"Bearer {HF_TOKEN}"
+    return headers
 
 
 def extract_audio_info(update: Update) -> Optional[tuple[str, str, Optional[int], str]]:
@@ -83,88 +98,186 @@ def extract_audio_info(update: Update) -> Optional[tuple[str, str, Optional[int]
     return None
 
 
-def _extract_result_path(result: Any) -> Optional[Path]:
-    """استخراج مسار ملف الصوت البشري المعزول من نتيجة Gradio."""
-    candidates: list[Path] = []
+def _extract_file_url(payload: Any) -> Optional[str]:
+    """استخراج رابط تحميل ملف الصوت المعزول من نتيجة Gradio."""
+    items: list[dict[str, Any]] = []
 
-    def collect(item: Any) -> None:
-        if isinstance(item, str) and item:
-            p = Path(item)
-            if p.exists():
-                candidates.append(p)
-        elif isinstance(item, dict):
-            path_val = item.get("path")
-            if isinstance(path_val, str) and Path(path_val).exists():
-                candidates.append(Path(path_val))
-        elif isinstance(item, (list, tuple)):
-            for sub in item:
-                collect(sub)
+    def collect(obj: Any) -> None:
+        if isinstance(obj, dict):
+            if obj.get("url") or obj.get("path"):
+                items.append(obj)
+        elif isinstance(obj, list):
+            for el in obj:
+                collect(el)
 
-    collect(result)
-    if not candidates:
+    collect(payload)
+    if not items:
         return None
 
-    for path in candidates:
-        if "vocal" in path.name.lower():
-            return path
-    return candidates[0]
+    chosen = items[0]
+    for item in items:
+        name = str(item.get("orig_name") or item.get("path") or "").lower()
+        if "vocal" in name:
+            chosen = item
+            break
+
+    url = chosen.get("url")
+    if isinstance(url, str) and url.startswith("http"):
+        return url
+    path = chosen.get("path")
+    if isinstance(path, str) and path:
+        return f"{GRADIO_HOST}/gradio_api/file={path}"
+    return None
 
 
-def separate_vocals_sync(input_path: Path, download_dir: Path) -> Path:
-    """استدعاء محرك عزل الصوت المجاني (GPU) بدون الحاجة لإعداد سيرفر ثانٍ."""
-    client_kwargs: dict[str, Any] = {"download_files": str(download_dir)}
-    if HF_TOKEN:
-        client_kwargs["hf_token"] = HF_TOKEN
+async def separate_vocals_http(
+    input_path: Path, filename: str, output_path: Path
+) -> None:
+    """استدعاء محرك عزل الصوت مباشرة عبر Gradio HTTP API باستخدام httpx بدون gradio_client."""
+    headers = build_gradio_headers()
+    timeout = httpx.Timeout(connect=30.0, read=300.0, write=120.0, pool=30.0)
 
-    try:
-        client = Client(GRADIO_SPACE, **client_kwargs)
-        result = client.predict(
-            media_file=handle_file(str(input_path)),
-            stem=["vocal"],
-            main=False,
-            dereverb=False,
-            vocal_effects=False,
-            background_effects=False,
-            vocal_reverb_room_size=0.15,
-            vocal_reverb_damping=0.7,
-            vocal_reverb_dryness=0.8,
-            vocal_reverb_wet_level=0.2,
-            vocal_delay_seconds=0.0,
-            vocal_delay_mix=0.0,
-            vocal_compressor_threshold_db=-15,
-            vocal_compressor_ratio=4.0,
-            vocal_compressor_attack_ms=1.0,
-            vocal_compressor_release_ms=100,
-            vocal_gain_db=0,
-            background_highpass_freq=120,
-            background_lowpass_freq=11000,
-            background_reverb_room_size=0.1,
-            background_reverb_damping=0.5,
-            background_reverb_wet_level=0.25,
-            background_compressor_threshold_db=-15,
-            background_compressor_ratio=4.0,
-            background_compressor_attack_ms=15,
-            background_compressor_release_ms=60,
-            background_gain_db=0,
-            target_format="MP3",
-            api_name="/sound_separate",
-        )
-    except Exception as exc:
-        err_text = str(exc)
-        logger.error("Vocal separation backend error: %s", err_text)
-        if "quota" in err_text.lower() or "exceeded" in err_text.lower():
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        # 1) رفع الملف الصوتي إلى المحرك
+        with input_path.open("rb") as audio_f:
+            upload_resp = await client.post(
+                f"{GRADIO_HOST}/gradio_api/upload",
+                headers=headers,
+                files={"files": (filename, audio_f, "application/octet-stream")},
+            )
+        if upload_resp.status_code != 200:
+            logger.error(
+                "Gradio upload failed (%s): %s",
+                upload_resp.status_code,
+                upload_resp.text[:300],
+            )
             raise RuntimeError(
-                "تم الوصول للحد المجاني المؤقت لمعالج العزل العام. "
-                "انتظر قليلاً ثم أعد المحاولة (أو أضف HF_TOKEN مجاني في إعدادات Render لزيادة الحصة)."
-            ) from exc
-        raise RuntimeError(
-            "تعذّر الاتصال بمحرك عزل الصوت حالياً. يرجى المحاولة مرة أخرى بعد لحظات."
-        ) from exc
+                f"فشل رفع الملف إلى محرك العزل (كود {upload_resp.status_code}). حاول مرة أخرى."
+            )
 
-    output_path = _extract_result_path(result)
-    if not output_path or output_path.stat().st_size == 0:
-        raise RuntimeError("لم يتم استلام ملف صوتي معزول صالح. يرجى المحاولة مرة أخرى.")
-    return output_path
+        uploaded_paths = upload_resp.json()
+        if not uploaded_paths or not isinstance(uploaded_paths, list):
+            logger.error("Unexpected upload response: %s", uploaded_paths)
+            raise RuntimeError("استجابة غير متوقعة عند رفع الملف لمحرك العزل.")
+
+        remote_path = uploaded_paths[0]
+
+        # 2) إرسال طلب عزل الصوت البشري فقط بصيغة MP3
+        call_payload = {
+            "data": [
+                {
+                    "path": remote_path,
+                    "orig_name": filename,
+                    "meta": {"_type": "gradio.FileData"},
+                },
+                ["vocal"],
+                False,
+                False,
+                False,
+                False,
+                0.15,
+                0.7,
+                0.8,
+                0.2,
+                0.0,
+                0.0,
+                -15,
+                4.0,
+                1.0,
+                100,
+                0,
+                120,
+                11000,
+                0.1,
+                0.5,
+                0.25,
+                -15,
+                4.0,
+                15,
+                60,
+                0,
+                "MP3",
+            ]
+        }
+
+        call_resp = await client.post(
+            f"{GRADIO_HOST}/gradio_api/call/sound_separate",
+            headers={**headers, "Content-Type": "application/json"},
+            json=call_payload,
+        )
+        if call_resp.status_code != 200:
+            logger.error(
+                "Gradio call failed (%s): %s",
+                call_resp.status_code,
+                call_resp.text[:300],
+            )
+            raise RuntimeError(
+                f"فشل بدء عملية العزل (كود {call_resp.status_code}). حاول مرة أخرى."
+            )
+
+        event_id = call_resp.json().get("event_id")
+        if not event_id:
+            raise RuntimeError("لم يتم استلام معرف العملية من محرك العزل.")
+
+        # 3) انتظار نتيجة المعالجة عبر SSE
+        event_type = ""
+        result_data: Any = None
+        error_detail = ""
+
+        async with client.stream(
+            "GET",
+            f"{GRADIO_HOST}/gradio_api/call/sound_separate/{event_id}",
+            headers=headers,
+        ) as sse_resp:
+            if sse_resp.status_code != 200:
+                body = (await sse_resp.aread()).decode("utf-8", errors="replace")
+                logger.error("Gradio SSE failed (%s): %s", sse_resp.status_code, body[:300])
+                raise RuntimeError("انقطع الاتصال بمحرك عزل الصوت. حاول مرة أخرى.")
+
+            async for raw_line in sse_resp.aiter_lines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("event:"):
+                    event_type = line.split(":", 1)[1].strip()
+                elif line.startswith("data:"):
+                    data_str = line.split(":", 1)[1].strip()
+                    if event_type == "complete":
+                        try:
+                            result_data = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            result_data = None
+                        break
+                    elif event_type == "error":
+                        error_detail = data_str
+                        logger.error("Gradio separation returned error event: %s", data_str)
+                        break
+
+        if event_type == "error":
+            low = error_detail.lower()
+            if any(k in low for k in ("quota", "zerogpu", "exceeded", "sign in", "gpu", "limit")):
+                raise RuntimeError(
+                    "انتهت الحصة المجانية المؤقتة لـ IP سيرفر Render المشترك.\n"
+                    "لحل المشكلة نهائياً: أضف متغير HF_TOKEN مجاني في إعدادات Render "
+                    "(من huggingface.co/settings/tokens)."
+                )
+            raise RuntimeError(
+                "رفض محرك العزل معالجة هذا الملف (تأكد أن الملف الصوتي صالح وغير فارغ)."
+            )
+
+        file_url = _extract_file_url(result_data)
+        if not file_url:
+            logger.error("Could not extract output file URL from: %s", result_data)
+            raise RuntimeError("لم يتم العثور على ملف الصوت الناتج من محرك العزل.")
+
+        # 4) تحميل ملف الصوت المعزول (MP3)
+        async with client.stream("GET", file_url, headers=headers) as dl_resp:
+            if dl_resp.status_code != 200:
+                logger.error("Failed to download vocals (%s) from %s", dl_resp.status_code, file_url)
+                raise RuntimeError("فشل تحميل الملف الصوتي الناتج من محرك العزل.")
+            with output_path.open("wb") as out_f:
+                async for chunk in dl_resp.aiter_bytes(chunk_size=256 * 1024):
+                    out_f.write(chunk)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -224,20 +337,23 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     try:
         input_path = tmp_dir / f"input{ext}"
-        download_dir = tmp_dir / "out"
-        download_dir.mkdir(parents=True, exist_ok=True)
+        output_path = tmp_dir / f"{Path(filename).stem}_vocals.mp3"
 
         tg_file = await context.bot.get_file(file_id)
         await tg_file.download_to_drive(custom_path=str(input_path))
+
+        if not input_path.exists() or input_path.stat().st_size == 0:
+            raise RuntimeError("الملف الصوتي المرسل فارغ أو تالف.")
 
         try:
             await status_msg.edit_text("🎛️ جاري حذف الموسيقى والإيقاع وعزل الصوت...")
         except Exception:
             pass
 
-        output_path = await asyncio.to_thread(
-            separate_vocals_sync, input_path, download_dir
-        )
+        await separate_vocals_http(input_path, filename, output_path)
+
+        if not output_path.exists() or output_path.stat().st_size == 0:
+            raise RuntimeError("الملف الصوتي الناتج فارغ. يرجى المحاولة مرة أخرى.")
 
         try:
             await status_msg.edit_text("📤 تم العزل بنجاح! جاري إرسال الملف...")
@@ -249,11 +365,10 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             action=ChatAction.UPLOAD_DOCUMENT,
         )
 
-        send_name = f"{Path(filename).stem}_vocals{output_path.suffix or '.mp3'}"
         with output_path.open("rb") as result_file:
             await message.reply_audio(
                 audio=result_file,
-                filename=send_name,
+                filename=output_path.name,
                 title=f"{title} (بدون موسيقى)",
                 caption="✅ تم حذف الموسيقى والإيقاع بنجاح!",
             )
