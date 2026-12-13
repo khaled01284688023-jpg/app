@@ -823,7 +823,7 @@ async def lifespan(_: FastAPI):
 web_app = FastAPI(title="Telegram Vocal Remover Bot", lifespan=lifespan)
 
 
-@web_app.get("/")
+@web_app.api_route("/", methods=["GET", "HEAD"])
 async def root():
     return {
         "service": "Telegram Vocal Remover Bot",
@@ -833,7 +833,7 @@ async def root():
     }
 
 
-@web_app.get("/health")
+@web_app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {"status": "ok"}
 
